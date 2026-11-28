@@ -1,0 +1,2 @@
+# One domain per line. Exceptions take precedence and include subdomains.
+# Example: required.example.com
