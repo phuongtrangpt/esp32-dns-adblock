@@ -4,6 +4,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,15 @@ def query(domain, qtype=1, edns=False):
 
 def response(packet, code=0, truncated=False):
     return packet[:2] + bytes([0x81 | (2 if truncated else 0), 0x80 | code]) + packet[4:]
+
+
+def positive(packet, ttl=60):
+    extra = struct.unpack_from("!H", packet, 10)[0]
+    end = len(packet) - 11 * extra
+    qtype = struct.unpack_from("!H", packet, end - 4)[0]
+    data = bytes.fromhex("c000020a" if qtype == 1 else "20010db800000000000000000000000a")
+    record = struct.pack("!HHHIH", 0xc00c, qtype, 1, ttl, len(data)) + data
+    return response(packet)[:6] + b"\0\1" + packet[8:end] + record + packet[end:]
 
 
 class UDP(socketserver.BaseRequestHandler):
@@ -78,7 +88,7 @@ class DNS(unittest.TestCase):
             ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror", "-pedantic",
              "-fsanitize=undefined", "-fno-sanitize-recover=all",
              "-I", str(temp), "-I", str(ROOT / "src"),
-             *(str(ROOT / "src" / f"{name}.cpp") for name in ("dns", "transport", "service")),
+             *(str(ROOT / "src" / f"{name}.cpp") for name in ("dns", "transport", "service", "cache")),
              str(ROOT / "tests" / "host_dns.cpp"), "-o", cls.exe], check=True,
         )
 
@@ -227,6 +237,94 @@ class DNS(unittest.TestCase):
             self.assertEqual(len(primary.queries), 25)
             self.assertEqual(len(secondary.queries), 25)
             self.assertEqual(result.stdout.count("25/25 (100.00%)"), 2)
+
+    def test_positive_lookup_cache_saves_999_upstream_requests(self):
+        with mock(lambda p: [positive(p)]) as primary, mock(lambda p: []) as fallback:
+            args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp"]
+            packets = [struct.pack("!H", n) + query("example.org")[2:] for n in range(1000)]
+            result = subprocess.run(args, input="\n".join(p.hex() for p in packets),
+                                    capture_output=True, text=True, check=True, timeout=5)
+            replies = [bytes.fromhex(line) for line in result.stdout.splitlines()]
+            self.assertEqual(len(replies), len(packets))
+            for request, reply in zip(packets, replies):
+                self.assertEqual(reply[:2], request[:2])
+                self.assertEqual(reply[3] & 15, 0)
+                self.assertEqual(reply[-4:], bytes.fromhex("c000020a"))
+            self.assertEqual(len(primary.queries), 1)
+            self.assertEqual(fallback.queries, [])
+
+    def test_ttl_ages_then_forwards_after_expiry(self):
+        with mock(lambda p: [positive(p, 2)]) as primary, mock(lambda p: []) as fallback:
+            args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp"]
+            with subprocess.Popen(args, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                def ttl(name, tx):
+                    packet = struct.pack("!H", tx) + query(name)[2:]
+                    child.stdin.write(packet.hex() + "\n")
+                    child.stdin.flush()
+                    wire = bytes.fromhex(child.stdout.readline())
+                    self.assertEqual(wire[:2], packet[:2])
+                    self.assertEqual(wire[12:len(packet)], packet[12:])
+                    return struct.unpack("!I", wire[-10:-6])[0]
+
+                self.assertEqual(ttl("Example.Org", 10), 2)
+                time.sleep(1.05)
+                self.assertEqual(ttl("eXAMPLE.oRG", 11), 1)
+                self.assertEqual(len(primary.queries), 1)
+                time.sleep(1.05)
+                self.assertEqual(ttl("example.org", 12), 2)
+                self.assertEqual(len(primary.queries), 2)
+                child.stdin.close()
+
+    def test_cache_separates_types_flags_and_edns_options(self):
+        plain = query("example.org")
+        aaaa = query("example.org", 28)
+        edns = query("example.org", edns=True)
+        empty_edns = edns[:-4] + bytes(4)
+        cd = plain[:3] + b"\x10" + plain[4:]
+        packets = [plain, aaaa, plain, aaaa, edns, edns, empty_edns, empty_edns, cd, cd]
+        with mock(lambda p: [positive(p)]) as primary, mock(lambda p: []) as fallback:
+            args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp"]
+            result = subprocess.run(args, input="\n".join(p.hex() for p in packets),
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(len(result.stdout.splitlines()), len(packets))
+            self.assertEqual(len(primary.queries), 7)
+
+    def test_cache_keeps_cname_chain_and_evicts_old_entries(self):
+        def cname(packet):
+            alias = b"\x05alias\x07example\x03org\0"
+            record = struct.pack("!HHHIH", 0xc00c, 5, 1, 30, len(alias)) + alias
+            offset = len(packet) + 12
+            address = struct.pack("!HHHIH", 0xc000 | offset, 1, 1, 60, 4) + bytes.fromhex("c000020a")
+            return response(packet)[:6] + b"\0\2" + packet[8:] + record + address
+
+        with mock(lambda p: [cname(p)]) as primary, mock(lambda p: []) as fallback:
+            args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp"]
+            packets = [query(f"domain-{i}.example.org") for i in range(48)]
+            packets.extend([packets[0], query("overflow.example.org"), packets[0], packets[1]])
+            result = subprocess.run(args, input="\n".join(p.hex() for p in packets),
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual(len(result.stdout.splitlines()), len(packets))
+            self.assertEqual(len(primary.queries), 50)
+            self.assertEqual(primary.queries[-1][2:], packets[1][2:])
+
+    def test_cache_does_not_keep_zero_ttl_or_negative_replies(self):
+        packet = query("example.org")
+        for answer in (lambda p: positive(p, 0), lambda p: response(p, 3), response):
+            with self.subTest(answer=answer), mock(lambda p: [answer(p)]) as primary, \
+                 mock(lambda p: []) as fallback:
+                args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp"]
+                subprocess.run(args, input=f"{packet.hex()}\n{packet.hex()}", capture_output=True,
+                               text=True, check=True, timeout=5)
+                self.assertEqual(len(primary.queries), 2)
+
+    def test_load_tool_unique_queries(self):
+        with mock(lambda p: [response(p, 3)]) as primary:
+            addr = f"127.0.0.1:{primary.server_address[1]}"
+            command = [sys.executable, str(ROOT / "tools" / "load_test.py"), "--server", addr,
+                       "--rate", "5", "--seconds", "1", "--timeout", "0.5", "--mode", "forwarded", "--unique"]
+            result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=5)
+            self.assertIn("5/5 (100.00%)", result.stdout)
+            self.assertEqual(len(set(packet[12:] for packet in primary.queries)), 5)
 
     def test_rule_generator_hosts_and_idn(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -4,6 +4,7 @@ from ipaddress import IPv4Address
 from math import ceil
 import struct
 import sys
+from uuid import uuid4
 
 
 def endpoint(value):
@@ -52,11 +53,11 @@ class Target(asyncio.DatagramProtocol):
     def connection_made(self, transport):
         self.transport = transport
 
-    def send(self, blocked):
+    def send(self, name, expected):
         self.sent += 1
         transaction = self.sent
-        self.pending[transaction] = self.clock(), 3 if blocked else 0
-        self.transport.sendto(request(transaction, BLOCKED if blocked else FORWARDED))
+        self.pending[transaction] = self.clock(), expected
+        self.transport.sendto(request(transaction, name))
 
     def datagram_received(self, data, _address):
         if len(data) < 12 or not (data[2] & 0x80):
@@ -92,6 +93,7 @@ class Target(asyncio.DatagramProtocol):
 async def stage(args, rate):
     loop = asyncio.get_running_loop()
     targets = [Target(address, args.timeout) for address in args.server]
+    unique_label = uuid4().hex[:12] if args.unique else None
     try:
         for target in targets:
             await loop.create_datagram_endpoint(lambda: target, remote_addr=target.address)
@@ -108,7 +110,13 @@ async def stage(args, rate):
             # Spread forwarded queries evenly across both targets.
             cycle = index // len(targets)
             blocked = args.mode == "blocked" or (args.mode == "mixed" and cycle % 4 != 0)
-            targets[index % len(targets)].send(blocked)
+            if blocked:
+                name, expected = BLOCKED, 3
+            elif unique_label:
+                name, expected = wire_name(f"{unique_label}-{index}.invalid"), 3
+            else:
+                name, expected = FORWARDED, 0
+            targets[index % len(targets)].send(name, expected)
             last_sent = loop.time()
         actual = (count - 1) / (last_sent - start) if count > 1 else float(rate)
         await asyncio.sleep(args.timeout + 0.05)
@@ -145,6 +153,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=15, help="Thời gian mỗi mức tải")
     parser.add_argument("--timeout", type=float, default=2.0)
     parser.add_argument("--mode", choices=["blocked", "forwarded", "mixed"], default="mixed")
+    parser.add_argument("--unique", action="store_true",
+                        help="Đổi tên cho từng truy vấn chuyển tiếp bằng tên .invalid duy nhất")
     parser.add_argument("--min-success", type=float, default=99.0)
     parser.add_argument("--max-p95-ms", type=float, default=200.0)
     args = parser.parse_args()
@@ -156,6 +166,8 @@ def main():
     if any(not 1 <= rate <= 300 or rate * args.seconds < len(args.server)
            for rate in args.rate):
         parser.error("Chọn từ 1 đến 300 truy vấn/giây và đủ mẫu cho từng bo.")
+    if args.unique and args.mode == "blocked":
+        parser.error("--unique dùng cho truy vấn chuyển tiếp, chọn --mode forwarded hoặc mixed.")
     args.rate = sorted(set(args.rate))
     try:
         return 0 if asyncio.run(measure(args)) else 1

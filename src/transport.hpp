@@ -17,7 +17,7 @@ struct Deadline {
     int64_t until;
 };
 
-uint32_t monotonicMs();
+uint64_t monotonicMs();
 int nonblocking(int fd);
 bool readFrame(int fd, dns::Packet& packet, size_t& size, const Deadline& deadline);
 bool writeFrame(int fd, const dns::Packet& packet, size_t size, const Deadline& deadline);

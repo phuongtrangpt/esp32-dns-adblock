@@ -78,8 +78,8 @@ bool accepted(const dns::Packet& reply) {
 
 Deadline::Deadline(unsigned milliseconds) : until(nowMs() + milliseconds) {}
 
-uint32_t monotonicMs() {
-    return static_cast<uint32_t>(nowMs());
+uint64_t monotonicMs() {
+    return nowMs();
 }
 
 int nonblocking(int fd) {

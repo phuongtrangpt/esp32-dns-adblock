@@ -19,6 +19,15 @@ struct Question {
     bool edns = false;
 };
 
+struct TtlList {
+    std::array<uint16_t, 24> offsets{};
+    unsigned count = 0;
+    uint32_t minimum = 0;
+};
+
+uint32_t read32(const uint8_t* bytes);
+void write32(uint8_t* bytes, uint32_t value);
+bool positiveReplyTtls(const Packet& packet, size_t size, const Question& query, TtlList& ttls);
 uint16_t read16(const uint8_t* bytes);
 void write16(uint8_t* bytes, uint16_t value);
 bool parseQuery(const Packet& packet, size_t size, Question& question);

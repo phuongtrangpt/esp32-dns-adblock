@@ -1,10 +1,11 @@
-# ESP32 DNS Adblock 0.1.0
+# ESP32 DNS Adblock 0.2.0
 
 Firmware lọc quảng cáo qua DNS cho ESP32-S3 N16R8 (16 MB flash, 8 MB PSRAM). Có thể dùng một bo để thử hoặc dùng hai bo chạy song song với modem nhà mạng.
 
 - Lọc tên miền và tên miền con. Firmware đi kèm 1.794 quy tắc, gồm một số máy chủ quảng cáo Xiaomi và danh sách hostsVN cho Việt Nam.
 - Trả lời DNS qua UDP và TCP cổng 53. Khi một DNS chuyển tiếp hết thời gian chờ hoặc báo SERVFAIL/REFUSED, bo thử DNS còn lại. Khi DNS dự phòng trả lời được, bo ưu tiên nó trong 12 giây rồi thử lại DNS chính. Hai máy chủ mặc định là `1.1.1.1` và `8.8.8.8`.
-- Trang trạng thái tại `http://IP-CUA-BO/` hiển thị số truy vấn chặn, chuyển tiếp, dùng máy chủ dự phòng, lỗi, thời gian hoạt động và heap. Thống kê được tính từ lúc bật nguồn. Firmware không ghi lịch sử tên miền đã truy cập.
+- Cache tối đa 48 phản hồi A/AAAA thành công theo TTL (tối đa 5 phút tại bo). Các yêu cầu UDP bị chặn hoặc đã có trong cache được trả lời ngay tại listener. Hàng đợi chuyển tiếp được tăng từ 7 lên 10 chỗ, với 4 luồng xử lý.
+- Trang trạng thái tại `http://IP-CUA-BO/` hiển thị số truy vấn chặn, trả từ cache, chuyển tiếp, dùng máy chủ dự phòng, lỗi, thời gian hoạt động và heap. Thống kê được tính từ lúc bật nguồn. Firmware không ghi lịch sử tên miền đã truy cập.
 - Mỗi bo kết nối Wi-Fi 2.4 GHz ở chế độ thiết bị khách và tự thử kết nối lại. Cấu hình Wi-Fi qua USB, lưu trên bo bằng NVS.
 
 ## 1. Nạp firmware
@@ -13,16 +14,25 @@ Dùng bo **ESP32-S3 N16R8 riêng**. Nạp firmware này sẽ thay ứng dụng �
 
 ### Windows với file BIN đã gộp
 
-Cài Python rồi mở PowerShell trong thư mục giải nén. Thay `COM14` bằng cổng nạp của bo. File gộp để cài lần đầu và sẽ đặt lại phân vùng lưu Wi-Fi cùng các thiết lập cũ. Khi cập nhật một bo đã cài firmware này, dùng cách nạp từ mã nguồn bên dưới để giữ Wi-Fi.
+Cài Python rồi mở PowerShell trong thư mục giải nén. Thay `COM14` bằng cổng nạp của bo. File gộp ở địa chỉ `0x0` dùng để cài lần đầu và đặt lại phân vùng lưu Wi-Fi. Nếu bo đã chạy v0.1.0 của dự án, dùng tệp APP ở mục bên dưới.
 
 ```powershell
 py -m pip install esptool==4.9.0 pyserial==3.5
-py -m esptool --chip esp32s3 --port COM14 --baud 115200 write_flash 0x0 firmware/ESP32-DNS-Adblock-v0.1.0-N16R8.bin
+py -m esptool --chip esp32s3 --port COM14 --baud 115200 --no-stub write_flash --flash_mode dio 0x0 firmware/ESP32-DNS-Adblock-v0.2.0-N16R8.bin
 ```
 
-Nếu đã tải bản 0.1.0 ban đầu và ESP32 không trả lời `--status` sau khi nạp, tải lại file BIN đã sửa đầu bootloader (chế độ DIO) hoặc thêm `--flash_mode dio` ngay sau `write_flash` khi nạp file cũ.
-
 Nếu chương trình không kết nối được để nạp, giữ **BOOT**, nhấn rồi thả **RST/EN**, sau đó thả **BOOT**. Kiểm tra lại cổng COM vì cổng nạp và cổng lúc firmware chạy có thể khác nhau. Khi nạp xong, nhấn RST một lần nếu bo vẫn ở chế độ nạp.
+
+### Cập nhật từ v0.1.0 và giữ cấu hình Wi-Fi
+
+Dùng tệp **APP** tại địa chỉ `0x10000` khi bo đã chạy v0.1.0 của dự án và đang dùng bảng phân vùng đi kèm. Cách này chỉ ghi phân vùng ứng dụng, giữ Wi-Fi đã lưu trong NVS. Thay `COM29` bằng cổng nạp của bo.
+
+```powershell
+py -m esptool --chip esp32s3 --port COM29 --baud 115200 --no-stub write_flash 0x10000 firmware/ESP32-DNS-Adblock-v0.2.0-N16R8-APP.bin
+py tools/setup_wifi.py COM29 --status
+```
+
+Chờ bo khởi động và kết nối lại Wi-Fi. Dòng trạng thái phải hiện `ESP32-DNS 0.2.0`. Các tệp BIN có mã kiểm tra trong [firmware/SHA256.txt](firmware/SHA256.txt).
 
 ### Biên dịch và nạp từ mã nguồn
 
@@ -87,7 +97,8 @@ py tools/load_test.py --server 192.168.1.250 --server 192.168.1.251 --rate 10 25
 ```
 
 - Kết quả tách theo từng bo, gồm tỷ lệ đúng, số timeout, số mã DNS sai và độ trễ p95/p99. Ví dụ p95 bằng 60 ms nghĩa là 95% phản hồi đúng nhận được trong 60 ms trở xuống. Ngưỡng mặc định để so sánh là ít nhất 99% câu trả lời đúng và p95 tối đa 200 ms mỗi bo. Đây là ngưỡng của bài thử, không phải cam kết của firmware.
-- Dùng `--mode blocked` để đo riêng phần lọc tại chỗ và `--mode forwarded` để đo chuyển tiếp. Kiểm tra mức tăng bộ đếm bỏ do quá tải và heap trong trang trạng thái. Đo ở vị trí định đặt bo vì chất lượng Wi-Fi và tốc độ DNS chuyển tiếp ảnh hưởng kết quả.
+- Dùng `--mode blocked` để đo riêng phần lọc tại chỗ. `--mode forwarded` hỏi lặp một tên miền để đo hiệu quả cache từ v0.2.0. Xem bộ đếm trả từ cache, bỏ do quá tải và heap trên trang trạng thái. Đo ở vị trí định đặt bo vì chất lượng Wi-Fi và tốc độ DNS chuyển tiếp ảnh hưởng kết quả.
+- Thêm `--unique` trong chế độ `forwarded` hoặc `mixed` để gửi mỗi truy vấn chuyển tiếp với tên .invalid mới và chờ NXDOMAIN. Bài này đo đường chuyển tiếp khi bo không có cache. Do máy chủ DNS bên ngoài có thể tự trả lời .invalid, kết quả không đại diện cho thời gian phân giải nhiều tên miền công khai thực tế.
 - Khi rút một bo, chạy lại lệnh một bo nhưng trỏ vào bo còn hoạt động, với **cùng mức tải tổng**. Bước này đo xem bo còn lại gánh được bao nhiêu. Kiểm tra thêm việc điện thoại tự đổi DNS bằng cách rút nguồn như mục 4.
 - Sau khi tìm được mức đạt, dùng `--rate MUC_DAT --seconds 180` để lặp lại trong ba phút. Xem thời gian hoạt động trên trang trạng thái để phát hiện trường hợp bo tự khởi động lại khi thử.
 

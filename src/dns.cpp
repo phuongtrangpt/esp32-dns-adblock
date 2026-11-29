@@ -14,6 +14,15 @@ void write16(uint8_t* bytes, uint16_t value) {
     bytes[1] = value & 0xff;
 }
 
+uint32_t read32(const uint8_t* bytes) {
+    return (static_cast<uint32_t>(read16(bytes)) << 16) | read16(bytes + 2);
+}
+
+void write32(uint8_t* bytes, uint32_t value) {
+    write16(bytes, value >> 16);
+    write16(bytes + 2, value & 0xffff);
+}
+
 static bool decodeName(const Packet& packet, size_t size, size_t& offset, Question& question,
                        bool allowCompression) {
     question.nameSize = 0;
@@ -92,6 +101,49 @@ bool matchesReply(const Packet& reply, size_t size, uint16_t id, const Question&
            readQuestion(reply, size, answer, true) && query.nameSize == answer.nameSize &&
            query.type == answer.type && query.klass == answer.klass &&
            std::memcmp(query.name.data(), answer.name.data(), query.nameSize) == 0;
+}
+
+bool positiveReplyTtls(const Packet& packet, size_t size, const Question& query, TtlList& ttls) {
+    Question question;
+    if (size < HeaderSize || (packet[2] & 0xfa) != 0x80 || (packet[3] & 0x1f) != 0 ||
+        !readQuestion(packet, size, question, false) || question.end != query.end ||
+        read16(&packet[8]) != 0 || read16(&packet[10]) > 1) return false;
+
+    unsigned answers = read16(&packet[6]);
+    if (answers == 0 || answers > ttls.offsets.size()) return false;
+
+    size_t offset = question.end;
+    bool hasAddress = false;
+    ttls.count = 0;
+    ttls.minimum = 300;
+    for (unsigned i = 0; i < answers; ++i) {
+        Question name;
+        if (!decodeName(packet, size, offset, name, true) || offset + 10 > size) return false;
+        const auto type = read16(&packet[offset]);
+        const auto klass = read16(&packet[offset + 2]);
+        const auto ttl = read32(&packet[offset + 4]);
+        const auto length = read16(&packet[offset + 8]);
+        size_t data = offset + 10;
+        if (ttl == 0 || klass != 1 || data + length > size) return false;
+        if (type == 5) {
+            size_t end = data;
+            if (!decodeName(packet, data + length, end, name, true) || end != data + length) return false;
+        } else if (type == query.type && length == (type == 1 ? 4 : 16)) {
+            hasAddress = true;
+        } else {
+            return false;
+        }
+        ttls.offsets[ttls.count++] = offset + 4;
+        ttls.minimum = std::min(ttls.minimum, ttl);
+        offset = data + length;
+    }
+    if (read16(&packet[10]) != 0) {
+        if (!query.edns || offset + 11 != size || packet[offset] != 0 ||
+            read16(&packet[offset + 1]) != 41 || read32(&packet[offset + 5]) != 0 ||
+            read16(&packet[offset + 9]) != 0) return false;
+        offset += 11;
+    }
+    return hasAddress && offset == size;
 }
 
 size_t localReply(Packet& packet, const Question* query, uint8_t rcode, bool truncated) {

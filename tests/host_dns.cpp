@@ -29,6 +29,6 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < size; ++i) {
             std::cout << Digits[reply[i] >> 4] << Digits[reply[i] & 15];
         }
-        std::cout << '\n';
+        std::cout << std::endl;
     }
 }

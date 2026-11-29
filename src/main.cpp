@@ -16,11 +16,11 @@
 #include "service.hpp"
 
 namespace {
-constexpr char Version[] = "0.1.0";
+constexpr char Version[] = "0.2.0";
 constexpr char UpstreamPrimary[] = "1.1.1.1";
 constexpr char UpstreamSecondary[] = "8.8.8.8";
-constexpr unsigned JobCount = 7;
-constexpr unsigned WorkerCount = 3;
+constexpr unsigned JobCount = 10;
+constexpr unsigned WorkerCount = 4;
 constexpr uint16_t DnsPort = 53;
 
 struct Credentials {
@@ -32,6 +32,7 @@ struct Job {
     int tcp = 0;
     sockaddr_in peer{};
     dns::Packet query{};
+    dns::Question question{};
     size_t size = 0;
 };
 
@@ -42,6 +43,8 @@ QueueHandle_t availableJobs;
 QueueHandle_t pendingJobs;
 Job jobs[JobCount];
 dns::Packet replies[WorkerCount];
+dns::Packet incomingUdp;
+dns::Packet immediateUdp;
 std::atomic<bool> tcpBusy{false};
 std::atomic<uint32_t> lanIp{0};
 std::atomic<uint32_t> lanMask{0};
@@ -95,21 +98,27 @@ void acceptQuery(bool tcp) {
         }
         job->tcp = fd;
     } else {
-        if (xQueueReceive(availableJobs, &job, 0) != pdTRUE) {
-            uint8_t discard;
-            recv(udpListener, &discard, sizeof discard, 0);
-            ++service.stats.busy;
+        const ssize_t size = recvfrom(udpListener, incomingUdp.data(), incomingUdp.size(), 0,
+                                      reinterpret_cast<sockaddr*>(&peer), &length);
+        if (size <= 0 || !localPeer(peer.sin_addr.s_addr)) return;
+
+        dns::Question question;
+        const size_t ready = service.tryLocal(incomingUdp, size, question, immediateUdp);
+        if (ready != DnsService::NeedsUpstream) {
+            if (ready) sendto(udpListener, immediateUdp.data(), ready, 0,
+                              reinterpret_cast<const sockaddr*>(&peer), sizeof peer);
             return;
         }
-        const ssize_t size = recvfrom(udpListener, job->query.data(), job->query.size(), 0,
-                                      reinterpret_cast<sockaddr*>(&peer), &length);
-        if (size <= 0 || !localPeer(peer.sin_addr.s_addr)) {
-            xQueueSend(availableJobs, &job, 0);
+
+        if (xQueueReceive(availableJobs, &job, 0) != pdTRUE) {
+            ++service.stats.busy;
             return;
         }
         job->tcp = -1;
         job->size = static_cast<size_t>(size);
         job->peer = peer;
+        job->question = question;
+        std::copy_n(incomingUdp.begin(), job->size, job->query.begin());
     }
     xQueueSend(pendingJobs, &job, portMAX_DELAY);
 }
@@ -148,7 +157,7 @@ void answerQueries(void* argument) {
             close(job->tcp);
             tcpBusy.store(false);
         } else {
-            const size_t size = service.answer(false, job->query, job->size, reply);
+            const size_t size = service.forward(false, job->query, job->size, job->question, reply);
             if (size) sendto(udpListener, reply.data(), size, 0,
                         reinterpret_cast<const sockaddr*>(&job->peer), sizeof job->peer);
         }
@@ -200,14 +209,15 @@ void startWeb() {
             "<h1>ESP32 DNS Adblock</h1><p>Phiên bản %s · %s · đã chạy %lu giây</p>"
             "<dl><dt>Danh sách chặn / ngoại lệ</dt><dd>%u / %u</dd>"
             "<dt>Truy vấn bị chặn</dt><dd>%u</dd><dt>Truy vấn chuyển tiếp thành công</dt><dd>%u</dd>"
-            "<dt>Trong đó dùng DNS dự phòng</dt><dd>%u</dd>"
+            "<dt>Truy vấn trả từ cache</dt><dd>%u</dd>"
+            "<dt>Chuyển tiếp dùng DNS dự phòng</dt><dd>%u</dd>"
             "<dt>Lỗi cả hai DNS chuyển tiếp</dt><dd>%u</dd>"
             "<dt>Yêu cầu bị bỏ do quá tải</dt><dd>%u</dd>"
             "<dt>Heap nội bộ còn trống / mức thấp nhất</dt><dd>%lu / %lu byte</dd></dl></html>",
             Version, WiFi.localIP().toString().c_str(),
             static_cast<unsigned long>(esp_timer_get_time() / 1000000),
             dns::BlockRuleCount, dns::AllowRuleCount, service.stats.blocked.load(),
-            service.stats.forwarded.load(), service.stats.fallback.load(),
+            service.stats.forwarded.load(), service.stats.cached.load(), service.stats.fallback.load(),
             service.stats.failures.load(), service.stats.busy.load(),
             static_cast<unsigned long>(ESP.getFreeHeap()),
             static_cast<unsigned long>(ESP.getMinFreeHeap()));
