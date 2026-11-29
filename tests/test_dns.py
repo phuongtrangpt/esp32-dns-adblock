@@ -88,7 +88,7 @@ class DNS(unittest.TestCase):
             ["g++", "-std=c++11", "-Wall", "-Wextra", "-Werror", "-pedantic",
              "-fsanitize=undefined", "-fno-sanitize-recover=all",
              "-I", str(temp), "-I", str(ROOT / "src"),
-             *(str(ROOT / "src" / f"{name}.cpp") for name in ("dns", "transport", "service", "cache")),
+             *(str(ROOT / "src" / f"{name}.cpp") for name in ("dns", "transport", "service", "cache", "user_rules")),
              str(ROOT / "tests" / "host_dns.cpp"), "-o", cls.exe], check=True,
         )
 
@@ -325,6 +325,32 @@ class DNS(unittest.TestCase):
             result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=5)
             self.assertIn("5/5 (100.00%)", result.stdout)
             self.assertEqual(len(set(packet[12:] for packet in primary.queries)), 5)
+
+    def test_web_adlist_import_matches_exactly_and_keeps_base_rules(self):
+        with mock(lambda p: [response(p)]) as primary, mock(lambda p: []) as fallback:
+            local = Path(self.temp.name) / "custom.txt"
+            local.write_bytes(b"\xef\xbb\xbf# sample\r\n0.0.0.0 Ads.Sample.TEST other.test\r\n"
+                              b"ads.sample.test.\n127.0.0.1 localhost\n")
+            names = ("ads.sample.test", "other.test", "cdn.doubleclick.net",
+                     "sub.ads.sample.test", "adtimaserver.vn", "test.doubleclick.net")
+            packets = [query(name) for name in names]
+            args = [self.exe, str(primary.server_address[1]), str(fallback.server_address[1]), "udp", str(local)]
+            result = subprocess.run(args, input="\n".join(p.hex() for p in packets),
+                                    capture_output=True, text=True, check=True, timeout=5)
+            self.assertEqual([bytes.fromhex(line)[3] & 15 for line in result.stdout.splitlines()],
+                             [3, 3, 3, 0, 0, 0])
+            self.assertEqual(len(primary.queries), 3)
+
+    def test_web_adlist_accepts_existing_hosts_vn_and_rejects_invalid_files(self):
+        args = [self.exe, "0", "0", "udp"]
+        valid = ROOT / "lists" / "block-hostsvn-vn.txt"
+        subprocess.run([*args, str(valid)], input="", capture_output=True, text=True, check=True, timeout=5)
+        invalid = Path(self.temp.name) / "invalid.txt"
+        for data in (b"ads.test\n||broken.test^", b"one.test two.test", b"ads.test\0",
+                     b"#" * 65537, b"bad..domain", b"# no entries"):
+            invalid.write_bytes(data)
+            result = subprocess.run([*args, str(invalid)], input="", capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 3, data[:40])
 
     def test_rule_generator_hosts_and_idn(self):
         with tempfile.TemporaryDirectory() as folder:

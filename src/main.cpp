@@ -1,5 +1,4 @@
 #include <Arduino.h>
-#include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
 
@@ -14,19 +13,15 @@
 
 #include "rules.generated.hpp"
 #include "service.hpp"
+#include "setup_web.hpp"
+#include "user_rules.hpp"
 
 namespace {
-constexpr char Version[] = "0.2.0";
 constexpr char UpstreamPrimary[] = "1.1.1.1";
 constexpr char UpstreamSecondary[] = "8.8.8.8";
 constexpr unsigned JobCount = 10;
 constexpr unsigned WorkerCount = 4;
 constexpr uint16_t DnsPort = 53;
-
-struct Credentials {
-    char ssid[33]{};
-    char password[64]{};
-};
 
 struct Job {
     int tcp = 0;
@@ -36,7 +31,7 @@ struct Job {
     size_t size = 0;
 };
 
-Credentials credentials;
+bool inPortal = false;
 DnsService service;
 WebServer web(80);
 QueueHandle_t availableJobs;
@@ -198,7 +193,8 @@ void startWeb() {
             web.send(403, "text/plain", "LAN only");
             return;
         }
-        char page[1500];
+        char page[1900];
+        const unsigned custom = dns::installedRuleCount();
         snprintf(page, sizeof page,
             "<!doctype html><html lang='vi'><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -207,6 +203,7 @@ void startWeb() {
             "<style>body{background:#171b22;color:#f4f4f4;font:16px system-ui;"
             "max-width:35rem;margin:3rem auto;padding:0 1rem}dd{margin:0 0 1rem;color:#f6ce62}</style>"
             "<h1>ESP32 DNS Adblock</h1><p>Phiên bản %s · %s · đã chạy %lu giây</p>"
+            "<p><a style='color:#f6ce62' href='/admin'>Quản trị danh sách chặn</a></p>"
             "<dl><dt>Danh sách chặn / ngoại lệ</dt><dd>%u / %u</dd>"
             "<dt>Truy vấn bị chặn</dt><dd>%u</dd><dt>Truy vấn chuyển tiếp thành công</dt><dd>%u</dd>"
             "<dt>Truy vấn trả từ cache</dt><dd>%u</dd>"
@@ -214,9 +211,10 @@ void startWeb() {
             "<dt>Lỗi cả hai DNS chuyển tiếp</dt><dd>%u</dd>"
             "<dt>Yêu cầu bị bỏ do quá tải</dt><dd>%u</dd>"
             "<dt>Heap nội bộ còn trống / mức thấp nhất</dt><dd>%lu / %lu byte</dd></dl></html>",
-            Version, WiFi.localIP().toString().c_str(),
+            FirmwareVersion, WiFi.localIP().toString().c_str(),
             static_cast<unsigned long>(esp_timer_get_time() / 1000000),
-            dns::BlockRuleCount, dns::AllowRuleCount, service.stats.blocked.load(),
+            (custom ? dns::StarterRuleCount + custom : dns::BlockRuleCount),
+            dns::AllowRuleCount, service.stats.blocked.load(),
             service.stats.forwarded.load(), service.stats.cached.load(), service.stats.fallback.load(),
             service.stats.failures.load(), service.stats.busy.load(),
             static_cast<unsigned long>(ESP.getFreeHeap()),
@@ -224,6 +222,7 @@ void startWeb() {
         web.sendHeader("Cache-Control", "no-store");
         web.send(200, "text/html; charset=utf-8", page);
     });
+    registerManagement(web, localPeer);
     web.begin();
 }
 
@@ -246,15 +245,18 @@ bool decodeHex(const char* start, size_t size, char* result, size_t capacity) {
 
 void serialCommand(Stream& port, const char* line) {
     if (strcmp(line, "STATUS") == 0) {
-        port.printf("ESP32-DNS %s IP=%s MAC=%s RULES=%u\n", Version,
-            WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str(), dns::BlockRuleCount);
+        const unsigned custom = dns::installedRuleCount();
+        port.printf("ESP32-DNS %s IP=%s MAC=%s RULES=%u\n", FirmwareVersion,
+            WiFi.localIP().toString().c_str(), WiFi.macAddress().c_str(),
+            custom ? dns::StarterRuleCount + custom : dns::BlockRuleCount);
         return;
     }
     if (strncmp(line, "WIFI ", 5) != 0) {
         port.println("ERROR unknown command");
         return;
     }
-    Credentials next;
+    NetworkSettings next;
+    std::memcpy(next.admin, settings.admin, sizeof next.admin);
     const char* ssid = line + 5;
     const char* separator = strchr(ssid, ' ');
     if (!separator || separator == ssid ||
@@ -265,13 +267,10 @@ void serialCommand(Stream& port, const char* line) {
         return;
     }
 
-    Preferences storage;
-    if (!storage.begin("dns-adblock") ||
-        storage.putBytes("wifi", &next, sizeof next) != sizeof next) {
+    if (!stageNetworkSettings(next)) {
         port.println("ERROR could not save Wi-Fi");
         return;
     }
-    storage.end();
     port.println("OK Wi-Fi saved");
     port.flush();
     delay(350);
@@ -312,21 +311,17 @@ void setup() {
     Serial.begin(115200);
     Serial0.begin(115200);
 
-    Preferences storage;
-    if (storage.begin("dns-adblock", true)) {
-        if (storage.getBytesLength("wifi") == sizeof credentials)
-            storage.getBytes("wifi", &credentials, sizeof credentials);
-        storage.end();
-    }
-    credentials.ssid[sizeof credentials.ssid - 1] = '\0';
-    credentials.password[sizeof credentials.password - 1] = '\0';
-
+    pinMode(0, INPUT_PULLUP);
     WiFi.persistent(false);
-    WiFi.mode(WIFI_STA);
-    WiFi.setAutoReconnect(true);
-    WiFi.setSleep(false);
-    if (credentials.ssid[0]) WiFi.begin(credentials.ssid, credentials.password);
+    const bool hasNetwork = loadNetworkSettings();
+    const bool connected = hasNetwork && connectNetwork();
+    if (!connected) {
+        inPortal = true;
+        startSetupPortal(web, hasNetwork);
+        return;
+    }
 
+    loadManagedRules();
     if (!startDns()) {
         Serial0.println("DNS listener unavailable, restarting");
         delay(3000);
@@ -339,6 +334,14 @@ void loop() {
     usbInput.poll(Serial);
     uartInput.poll(Serial0);
 
+    if (inPortal) {
+        web.handleClient();
+        pollSetupPortal();
+        delay(10);
+        return;
+    }
+    pollSetupButton();
+
     if (WiFi.status() == WL_CONNECTED) {
         lanMask.store(static_cast<uint32_t>(WiFi.subnetMask()));
         lanIp.store(static_cast<uint32_t>(WiFi.localIP()));
@@ -346,7 +349,7 @@ void loop() {
     } else {
         lanIp.store(0);
         static uint32_t lastReconnect = millis();
-        if (credentials.ssid[0] && millis() - lastReconnect >= 30000) {
+        if (settings.ssid[0] && millis() - lastReconnect >= 30000) {
             lastReconnect = millis();
             WiFi.reconnect();
         }

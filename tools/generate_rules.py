@@ -54,6 +54,7 @@ def generate(root, output):
         lines.append("    nullptr,")
         lines.append("};")
     lines.extend((f"constexpr unsigned BlockRuleCount = {len(block) + len(exact)};",
+                  f"constexpr unsigned StarterRuleCount = {len(block)};",
                   f"constexpr unsigned AllowRuleCount = {len(allow)};", "}", ""))
     contents = "\n".join(lines)
     if not output.exists() or output.read_text(encoding="utf-8") != contents:

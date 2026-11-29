@@ -1,4 +1,5 @@
 #include "dns.hpp"
+#include "user_rules.hpp"
 #include "rules.generated.hpp"
 
 #include <algorithm>
@@ -182,6 +183,10 @@ static bool hasSuffix(const char* name, const char* const (&rules)[Size]) {
     return false;
 }
 
+bool builtInFileRule(const char* domain) {
+    return hasRule(domain, ExactBlockRules);
+}
+
 bool blocked(const Question& query) {
     if (query.klass != 1) return false;
 
@@ -199,6 +204,6 @@ bool blocked(const Question& query) {
     }
 
     return !hasSuffix(domain, AllowRules) &&
-           (hasSuffix(domain, BlockRules) || hasRule(domain, ExactBlockRules));
+           (hasSuffix(domain, BlockRules) || fileRule(domain));
 }
 }
