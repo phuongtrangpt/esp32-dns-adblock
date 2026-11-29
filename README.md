@@ -20,6 +20,8 @@ py -m pip install esptool==4.9.0 pyserial==3.5
 py -m esptool --chip esp32s3 --port COM14 --baud 115200 write_flash 0x0 firmware/ESP32-DNS-Adblock-v0.1.0-N16R8.bin
 ```
 
+Nếu đã tải bản 0.1.0 ban đầu và ESP32 không trả lời `--status` sau khi nạp, tải lại file BIN đã sửa đầu bootloader (chế độ DIO) hoặc thêm `--flash_mode dio` ngay sau `write_flash` khi nạp file cũ.
+
 Nếu chương trình không kết nối được để nạp, giữ **BOOT**, nhấn rồi thả **RST/EN**, sau đó thả **BOOT**. Kiểm tra lại cổng COM vì cổng nạp và cổng lúc firmware chạy có thể khác nhau. Khi nạp xong, nhấn RST một lần nếu bo vẫn ở chế độ nạp.
 
 ### Biên dịch và nạp từ mã nguồn
